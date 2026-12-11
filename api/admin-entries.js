@@ -1,4 +1,4 @@
-const {configured,json,adminUser,supa}=require('./_lib');
+const {configured,storageConfigured,json,adminUser,leadSupa}=require('./_lib');
 const ALLOWED_DECISIONS=new Set(['Yes, sign me up','Needs to think','Not right now','__empty']);
 const PER_PAGE=100;
 function countFrom(response){
@@ -10,12 +10,12 @@ function countFrom(response){
 async function countRows(decision){
  const u=new URLSearchParams({select:'id',limit:'0'});
  if(decision)u.set('decision',decision==='__empty'?'eq.':'eq.'+decision);
- const r=await supa('/rest/v1/founding_sessions?'+u.toString(),{method:'HEAD',headers:{Prefer:'count=exact'}});
+ const r=await leadSupa('/rest/v1/founding_sessions?'+u.toString(),{method:'HEAD',headers:{Prefer:'count=exact'}});
  return countFrom(r);
 }
 module.exports=async function handler(req,res){
  if(req.method!=='GET')return json(res,405,{error:'Method not allowed'});
- if(!configured())return json(res,503,{error:'Admin configuration is incomplete'});
+ if(!configured()||!storageConfigured())return json(res,503,{error:'Admin configuration is incomplete'});
  try{
   const user=await adminUser(req);if(!user)return json(res,401,{error:'Please sign in'});
   const page=Math.max(0,Math.min(10000,Number.parseInt(req.query.page||'0',10)||0));
@@ -28,7 +28,7 @@ module.exports=async function handler(req,res){
    params.set('or','('+cols.map(x=>x+'.ilike.*'+search+'*').join(',')+')');
   }
   if(decision)params.set('decision',decision==='__empty'?'eq.':'eq.'+decision);
-  const result=await supa('/rest/v1/founding_sessions?'+params.toString(),{headers:{Prefer:'count=exact'}});
+  const result=await leadSupa('/rest/v1/founding_sessions?'+params.toString(),{headers:{Prefer:'count=exact'}});
   if(!result.ok){
    console.error('Admin search Supabase HTTP status',result.status);
    return json(res,502,{error:'Unable to load entries'});
