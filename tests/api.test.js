@@ -2,6 +2,8 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 process.env.SUPABASE_URL='https://example.supabase.co';
 process.env.SUPABASE_SECRET_KEY='dummy-secret';
+process.env.LEADS_SUPABASE_URL='https://central.example.supabase.co';
+process.env.LEADS_SUPABASE_SECRET_KEY='unit-test-storage-key';
 process.env.ADMIN_EMAIL='admin@example.com';
 const submission=require('../api/submissions');
 const entries=require('../api/admin-entries');
@@ -16,5 +18,5 @@ test('admin allowlist refuses other users',async()=>{const r=res();await login(r
 test('valid submission is stored through private API',async()=>{
 const previous=global.fetch;let seen=null;
 global.fetch=async(url,opts)=>{seen={url,opts};return {ok:true,status:201}};
-try{const r=res();await submission(req({id:'a6a20c4a-bffd-4db1-b213-dfe05b2c3da2',session:{owner:'Owner',business:'Company',ratings:{'Lead Rescue':'Must have'}}}),r);assert.equal(r.statusCode,200);assert.ok(seen.url.includes('founding_sessions'));assert.deepEqual(JSON.parse(seen.opts.body).payload.ratings,{'Lead Rescue':'Must have'})}finally{global.fetch=previous}
+try{const r=res();await submission(req({id:'a6a20c4a-bffd-4db1-b213-dfe05b2c3da2',session:{owner:'Owner',business:'Company',ratings:{'Lead Rescue':'Must have'}}}),r);assert.equal(r.statusCode,200);assert.ok(seen.url.startsWith('https://central.example.supabase.co/rest/v1/founding_sessions'));assert.deepEqual(JSON.parse(seen.opts.body).payload.ratings,{'Lead Rescue':'Must have'})}finally{global.fetch=previous}
 });
