@@ -1,0 +1,78 @@
+name: Dependency security audit (no deployment)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NPM_CONFIG_IGNORE_SCRIPTS: "true"
+      NPM_CONFIG_REGISTRY: "https://registry.npmjs.org/"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Validate registry dependencies, resolve missing lock and audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, pathlib, shutil, tempfile, subprocess, re, hashlib, base64
+          root=pathlib.Path.cwd()
+          p=json.loads((root/"package.json").read_text())
+          for key in ("dependencies","devDependencies","optionalDependencies","peerDependencies"):
+              for name,value in p.get(key,{}).items():
+                  if not isinstance(value,str) or not re.fullmatch(r"[0-9A-Za-z.*^~<>=| +\-]+",value) or value.startswith(("file","git","http","workspace","link")):
+                      raise SystemExit("Non-registry dependency spec requires manual review")
+          for name in p.get("scripts",{}):
+              if re.match(r"^(?:pre|post)(?:install|build|start|dev|publish|prepare)|^(?:install|prepare|prepublishOnly)$",name,re.I):
+                  raise SystemExit("Unexpected lifecycle script")
+          def validate(lock):
+              if lock.get("lockfileVersion")!=3:return False
+              packages=lock.get("packages",{})
+              entry=packages.get("",{})
+              if any(entry.get(k,{})!=p.get(k,{}) for k in ("dependencies","devDependencies","optionalDependencies")):return False
+              for name,data in packages.items():
+                  if not name:continue
+                  if data.get("link"):return False
+                  if data.get("inBundle") and not data.get("resolved"):continue
+                  if not str(data.get("resolved","")).startswith("https://registry.npmjs.org/") or not data.get("integrity"):return False
+              return True
+          with tempfile.TemporaryDirectory() as work:
+              work=pathlib.Path(work)
+              shutil.copyfile(root/"package.json",work/"package.json")
+              (work/".npmrc").write_text("ignore-scripts=true\nregistry=https://registry.npmjs.org/\n")
+              original=root/"package-lock.json"
+              valid=original.exists() and validate(json.loads(original.read_text()))
+              if valid:
+                  shutil.copyfile(original,work/"package-lock.json")
+              else:
+                  subprocess.run(["npm","install","--package-lock-only","--ignore-scripts","--no-audit","--no-fund"],cwd=work,check=True)
+              raw=(work/"package-lock.json").read_bytes()
+              lock=json.loads(raw)
+              if not validate(lock):raise SystemExit("Lockfile failed integrity or manifest validation")
+              summary={"committed_lock_valid":valid,"entries":len(lock.get("packages",{})),"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)}
+              audit=subprocess.run(["npm","audit","--json","--audit-level=low"],cwd=work,capture_output=True,text=True)
+              try:
+                  report=json.loads(audit.stdout)
+              except Exception:
+                  raise SystemExit("Registry audit did not return a valid report")
+              counts=report.get("metadata",{}).get("vulnerabilities")
+              if not isinstance(counts,dict):raise SystemExit("Missing vulnerability result")
+              summary["vulnerabilities"]=counts
+              summary["audit_exit"]=audit.returncode
+              summary["advisories"]=[{"package":name,"severity":v.get("severity"),"fix_available":v.get("fixAvailable")} for name,v in report.get("vulnerabilities",{}).items()]
+              print("AUDIT_RESULT "+json.dumps(summary,separators=(",",":")),flush=True)
+              if not valid:
+                  encoded=base64.b64encode(raw).decode()
+                  for i in range(0,len(encoded),240):print("LOCKFILE_B64:"+encoded[i:i+240])
+              if audit.returncode or counts.get("total",0):raise SystemExit("Dependency vulnerability remediation required")
+          PY
