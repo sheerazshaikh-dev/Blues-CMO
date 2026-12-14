@@ -5,12 +5,6 @@ node_modules/
 config.bat
 
 # Security
-.env
-.env.*
 !.env.example
 *.pem
 /init
-/.vscode/eslint
-/.vscode/eslint-check.cmd
-/.vscode/eslint-check.sh
-/.vscode/tasks.json
