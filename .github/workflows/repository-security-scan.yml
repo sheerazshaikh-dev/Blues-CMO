@@ -1,0 +1,135 @@
+# REPOSITORY_SECURITY_SCAN_V1
+name: Repository security scan (static, no deploy)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Read-only scan of Git blobs and branch history
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import subprocess, re, json, base64, gzip, io, zipfile, hashlib, collections, sys
+          def git(*args):
+              return subprocess.check_output(["git",*args])
+          refs = git("for-each-ref","--format=%(refname)","refs/remotes/origin","refs/tags").decode().splitlines()
+          refs = [r for r in refs if r != "refs/remotes/origin/HEAD"]
+          if not refs: refs=["HEAD"]
+          known = {"e1a1adf607bef682c4b789ba8b66e53d5dfdf1f4","5cbf1bcfaea77cefe80984178b633fbb0c6da4ae","73e9d7e78883180aff57271225218abc334954c5","1c3c5902486aea11cadba7bb2fb4d0e76e6ecdd1"}
+          badpath = re.compile(r"(^|/)(init|\.vscode/(eslint|eslint-check\.(cmd|sh)|tasks\.json))$",re.I)
+          secretpath = re.compile(r"(^|/)\.env(?:\..+)?$",re.I)
+          patterns = {
+           "dynamic-code": rb"(?<![\w.])eval\s*\(|\bnew\s+Function\s*\(",
+           "process-execution": rb"(?:node:)?child_process|(?:execSync|spawnSync)\s*\(",
+           "remote-shell": rb"(?:curl|wget)\b[^\r\n]{0,500}\|\s*(?:bash|sh)\b|powershell[^\r\n]{0,200}(?:EncodedCommand|ExecutionPolicy\s+Bypass)",
+           "hidden-code": rb"[ \t]{100,}\S",
+           "auto-editor-task": rb'"runOn"\s*:\s*"folderOpen"|"task\.allowAutomaticTasks"\s*:\s*true',
+           "obfuscation": rb"PolinRider|(?:x-payload-b64|_eslintShadowConfig)|String\.fromCharCode\s*\(",
+           "potential-secret": rb"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----|(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{50,}|sk_live_[A-Za-z0-9]{15,}|sk-proj-[A-Za-z0-9_-]{20,}|sb_secret_[A-Za-z0-9_-]{15,}|AKIA[A-Z0-9]{16})",
+           "svg-active-content": rb"<(?:script|foreignObject|iframe|object|embed)\b|(?:href|src)\s*=\s*['\"]\s*javascript:"
+          }
+          compiled={k:re.compile(v,re.I) for k,v in patterns.items()}
+          tree_by_ref={}; current=collections.defaultdict(list); path_flags=[]
+          for ref in refs:
+              rows=git("ls-tree","-r","-z",ref).split(b"\0")
+              count=0
+              for row in rows:
+                  if not row: continue
+                  meta,path=row.split(b"\t",1); mode,typ,sha=meta.decode().split(); path=path.decode("utf-8","replace")
+                  if typ != "blob": 
+                      path_flags.append({"ref":ref,"path":path,"type":"submodule-or-nonblob"}); continue
+                  count+=1; current[sha].append((ref,path))
+                  if badpath.search(path): path_flags.append({"ref":ref,"path":path,"sha":sha,"type":"review-execution-hook"})
+                  if secretpath.search(path) and not path.lower().endswith((".example",".sample",".template")): path_flags.append({"ref":ref,"path":path,"sha":sha,"type":"tracked-env-file"})
+                  if mode=="120000": path_flags.append({"ref":ref,"path":path,"sha":sha,"type":"symlink"})
+              tree_by_ref[ref]=count
+          objects={}
+          for row in git("rev-list","--objects","--all").splitlines():
+              parts=row.split(b" ",1); sha=parts[0].decode()
+              if len(parts)>1: objects[sha]=parts[1].decode("utf-8","replace")
+          for sha,locations in current.items(): objects.setdefault(sha,locations[0][1])
+          p=subprocess.Popen(["git","cat-file","--batch"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+          seen=0; bytes_read=0; binary=0; skipped=[]; findings=[]; decoded=0
+          def inspect(data,path,depth=0):
+              global decoded
+              out=set()
+              if data.startswith((b"MZ",b"\x7fELF",b"\xcf\xfa\xed\xfe",b"\xfe\xed\xfa\xcf")): out.add("executable-binary")
+              istext=b"\x00" not in data[:8192] and (not data or sum(c<9 or 13<c<32 for c in data[:8192])/max(1,len(data[:8192]))<.03)
+              if istext:
+                  for name,rx in compiled.items():
+                      if name=="svg-active-content" and not (path.lower().endswith(".svg") or depth): continue
+                      if rx.search(data): out.add(name)
+                  if path.endswith("package.json"):
+                      try:
+                          d=json.loads(data)
+                          if any(re.match(r"^(?:pre|post)(?:install|build|start|dev|publish|prepare)|^(?:install|prepare|prepublishOnly)$",k,re.I) for k in d.get("scripts",{})): out.add("npm-lifecycle-hook")
+                      except Exception: out.add("invalid-package-json")
+                  if depth==0:
+                      for m in re.finditer(rb"(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{256,}={0,2})(?![A-Za-z0-9+/])",data):
+                          if len(m.group())>8_000_000: out.add("oversize-encoded-content"); continue
+                          try: raw=base64.b64decode(m.group(),validate=True)
+                          except Exception: continue
+                          decoded+=1
+                          if raw.startswith(b"\x1f\x8b"):
+                              try:
+                                  with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f: raw=f.read(4_000_001)
+                                  if len(raw)>4_000_000: out.add("oversize-compressed-content");continue
+                              except Exception: out.add("invalid-compressed-content");continue
+                          out.update("encoded:"+x for x in inspect(raw,path,1)[0])
+              if depth==0 and data.startswith(b"PK\x03\x04"):
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(data)) as z:
+                          total=0
+                          for member in z.infolist():
+                              if member.is_dir(): continue
+                              total+=member.file_size
+                              if total>40_000_000 or member.file_size>4_000_000:
+                                  out.add("archive-limit");break
+                              try: out.update("archive:"+x for x in inspect(z.read(member),member.filename,1)[0])
+                              except Exception: out.add("unreadable-archive-entry")
+                  except Exception: out.add("invalid-archive")
+              return out,istext
+          for sha,path in objects.items():
+              p.stdin.write((sha+"\n").encode());p.stdin.flush()
+              hdr=p.stdout.readline().split()
+              if len(hdr)!=3:
+                  skipped.append({"sha":sha,"path":path,"reason":"object-unavailable"}); continue
+              _,typ,n=hdr; size=int(n); data=p.stdout.read(size);p.stdout.read(1)
+              if typ!=b"blob": continue
+              seen+=1;bytes_read+=size
+              if size>64_000_000:
+                  skipped.append({"sha":sha,"path":path,"reason":"size-limit","bytes":size});continue
+              if path==".github/workflows/repository-security-scan.yml" and b"REPOSITORY_SECURITY_SCAN_V1" in data:
+                  continue
+              try:
+                  flags,istext=inspect(data,path)
+              except Exception as exc:
+                  skipped.append({"sha":sha,"path":path,"reason":"scanner-error:"+type(exc).__name__});continue
+              if not istext: binary+=1
+              if sha in known: flags.add("known-malware-blob")
+              if badpath.search(path): flags.add("review-execution-hook")
+              if secretpath.search(path) and not path.lower().endswith((".example",".sample",".template")): flags.add("tracked-env-file")
+              if flags: findings.append({"sha":sha,"path":path,"flags":sorted(flags),"current":current.get(sha,[])})
+          p.stdin.close();p.wait()
+          summary={"refs":tree_by_ref,"reachable_commits":int(git("rev-list","--all","--count")),"unique_blobs_read":seen,"bytes_read":bytes_read,"binary_blobs":binary,"encoded_blocks_decoded":decoded,"findings":len(findings),"skipped":len(skipped),"path_flags":len(path_flags)}
+          print("SCAN_SUMMARY "+json.dumps(summary,separators=(",",":")))
+          for f in sorted(findings,key=lambda x:(not bool(x["current"]),x["path"]))[:300]:
+              # Compact repeated branch references while retaining count.
+              f["current_count"]=len(f["current"]);f["current"]=f["current"][:5]
+              print("SCAN_FINDING "+json.dumps(f,separators=(",",":")))
+          for f in path_flags[:100]: print("SCAN_PATH "+json.dumps(f,separators=(",",":")))
+          for f in skipped[:100]: print("SCAN_SKIPPED "+json.dumps(f,separators=(",",":")))
+          print("SCAN_DONE")
+          PY
